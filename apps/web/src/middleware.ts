@@ -43,6 +43,27 @@ const PROTECTED_PREFIXES = [
 // Routes that redirect to /dashboard when already authenticated
 const AUTH_ONLY_ROUTES = ['/login']
 
+function buildRedirectUrl(
+  request: NextRequest,
+  pathname: string,
+  callbackUrl?: string,
+): URL {
+  const proto =
+    request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ||
+    request.nextUrl.protocol.replace(':', '') ||
+    'http'
+  const host =
+    request.headers.get('x-forwarded-host')?.split(',')[0]?.trim() ||
+    request.headers.get('host') ||
+    request.nextUrl.host
+
+  const url = new URL(pathname, `${proto}://${host}`)
+  if (callbackUrl) {
+    url.searchParams.set('callbackUrl', callbackUrl)
+  }
+  return url
+}
+
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
 
@@ -54,16 +75,11 @@ export function middleware(request: NextRequest) {
   const hasSession = Boolean(request.cookies.get('wms_session')?.value)
 
   if (isProtected && !hasSession) {
-    const url = request.nextUrl.clone()
-    url.pathname = '/login'
-    url.searchParams.set('callbackUrl', pathname)
-    return NextResponse.redirect(url)
+    return NextResponse.redirect(buildRedirectUrl(request, '/login', pathname))
   }
 
   if (isAuthOnly && hasSession) {
-    const url = request.nextUrl.clone()
-    url.pathname = '/dashboard'
-    return NextResponse.redirect(url)
+    return NextResponse.redirect(buildRedirectUrl(request, '/dashboard'))
   }
 
   return NextResponse.next()
