@@ -4,17 +4,10 @@ import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { loginSchema, type LoginInput } from '@wms/shared'
-import { api, setAccessToken } from '@/lib/api-client'
+import { api, setAccessToken, setSessionCookie } from '@/lib/api-client'
 import { useAuthStore, type AuthUser } from '@/store/auth.store'
 import { useRouter } from 'next/navigation'
 import { Loader2 } from 'lucide-react'
-
-/** Set a non-httpOnly cookie readable by Next.js middleware */
-function setSessionCookie() {
-  // 7 days to match refresh-token lifetime
-  const maxAge = 7 * 24 * 60 * 60
-  document.cookie = `wms_session=1; path=/; max-age=${maxAge}; samesite=lax`
-}
 
 export default function LoginForm() {
   const router = useRouter()

@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import Link from 'next/link'
 import { useAuthStore } from '@/store/auth.store'
 import { usePathname } from 'next/navigation'
 
@@ -73,7 +74,7 @@ export function SidebarNav() {
               {visibleItems.map((item) => {
                 const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
                 return (
-                  <a
+                  <Link
                     key={item.href}
                     href={item.href}
                     className={`flex items-center gap-3 rounded-lg px-3 py-2 transition-all text-sm ${
@@ -83,7 +84,7 @@ export function SidebarNav() {
                     }`}
                   >
                     {item.label}
-                  </a>
+                  </Link>
                 )
               })}
             </div>

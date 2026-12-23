@@ -4,17 +4,19 @@
  * Features:
  *   - Automatically attaches Bearer access token
  *   - On 401, attempts silent token refresh via /auth/refresh (raw fetch — never recursive)
- *   - On refresh failure, clears auth state and redirects to /login
- *   - Typed response helpers
- *
- * IMPORTANT — recursion prevention:
- *   ensureFreshToken() MUST NOT call apiFetch(). It uses the native fetch() directly
- *   so that the 401→refresh→401→... mutual recursion cannot occur.
+ *   - Serializes refreshes across same-tab requests and across browser tabs
+ *   - Syncs refreshed tokens back into Zustand/sessionStorage and BroadcastChannel
+ *   - Only clears session and redirects to /login on definitive 401/403 auth failures
  */
 
 const BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ??
   'http://localhost:3001/api/v1'
+
+const PUBLIC_AUTH_PATHS = ['/auth/login', '/auth/refresh']
+const SESSION_COOKIE_MAX_AGE = 7 * 24 * 60 * 60
+const AUTH_CHANNEL_NAME = 'wms-auth'
+const REFRESH_LOCK_KEY = 'wms_refresh_lock'
 
 // ─────────────────────────────────────────────────────────────
 // Types
@@ -35,18 +37,78 @@ export interface PaginatedResponse<T> {
   hasMore: boolean
 }
 
+type AuthSyncEvent =
+  | { type: 'TOKEN_REFRESHED'; accessToken: string }
+  | { type: 'SESSION_CLEARED' }
+
+interface AuthSyncCallbacks {
+  onTokenRefreshed?: (token: string) => void
+  onSessionCleared?: () => void
+}
+
 // ─────────────────────────────────────────────────────────────
-// Token management (client-side in-memory only)
+// Token & cross-tab coordination state
 // ─────────────────────────────────────────────────────────────
 
 let accessToken: string | null = null
-
-/**
- * A single, shared refresh promise. When a refresh is in-flight, all callers
- * await this same promise so we never fire parallel /auth/refresh requests.
- * Cleared to null in the finally block so subsequent refreshes are possible.
- */
 let refreshPromise: Promise<string> | null = null
+let isRedirecting = false
+let authSync: AuthSyncCallbacks = {}
+let authChannel: BroadcastChannel | null = null
+let channelInitialized = false
+
+function isPublicAuthPath(path: string): boolean {
+  return PUBLIC_AUTH_PATHS.some(
+    (p) => path === p || path.startsWith(`${p}?`) || path.startsWith(`${p}/`),
+  )
+}
+
+function getAuthChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+    return null
+  }
+  if (!authChannel) {
+    authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+  }
+  return authChannel
+}
+
+function ensureAuthChannelListener() {
+  if (channelInitialized || typeof window === 'undefined') return
+  const channel = getAuthChannel()
+  if (!channel) return
+
+  channelInitialized = true
+  channel.onmessage = (event: MessageEvent<AuthSyncEvent>) => {
+    const data = event.data
+    if (!data || typeof data !== 'object') return
+
+    if (data.type === 'TOKEN_REFRESHED' && data.accessToken) {
+      setAccessToken(data.accessToken)
+      authSync.onTokenRefreshed?.(data.accessToken)
+    } else if (data.type === 'SESSION_CLEARED') {
+      setAccessToken(null)
+      authSync.onSessionCleared?.()
+      if (!window.location.pathname.startsWith('/login') && !isRedirecting) {
+        isRedirecting = true
+        window.location.href = `/login?callbackUrl=${encodeURIComponent(window.location.pathname)}`
+      }
+    }
+  }
+}
+
+export function broadcastAuthEvent(event: AuthSyncEvent) {
+  try {
+    getAuthChannel()?.postMessage(event)
+  } catch {
+    // Ignore errors when channel is unavailable or closing
+  }
+}
+
+export function registerAuthSync(callbacks: AuthSyncCallbacks) {
+  authSync = callbacks
+  ensureAuthChannelListener()
+}
 
 export function setAccessToken(token: string | null) {
   accessToken = token
@@ -56,40 +118,119 @@ export function getAccessToken(): string | null {
   return accessToken
 }
 
+// ─────────────────────────────────────────────────────────────
+// Session marker cookie helpers (readable by Next.js middleware)
+// ─────────────────────────────────────────────────────────────
+
+export function setSessionCookie() {
+  if (typeof document === 'undefined') return
+  const secure =
+    typeof window !== 'undefined' && window.location.protocol === 'https:'
+      ? '; secure'
+      : ''
+  document.cookie = `wms_session=1; path=/; max-age=${SESSION_COOKIE_MAX_AGE}; samesite=lax${secure}`
+}
+
+export function clearSessionCookie() {
+  if (typeof document === 'undefined') return
+  const secure =
+    typeof window !== 'undefined' && window.location.protocol === 'https:'
+      ? '; secure'
+      : ''
+  document.cookie = `wms_session=; path=/; max-age=0; samesite=lax${secure}`
+}
+
+// ─────────────────────────────────────────────────────────────
+// Cross-tab refresh lock
+// ─────────────────────────────────────────────────────────────
+
+async function withCrossTabRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request('wms-auth-refresh', fn)
+  }
+
+  // Fallback lease mutex for non-HTTPS LAN environments where navigator.locks is unavailable
+  const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const leaseMs = 8000
+  const deadline = Date.now() + 5000
+
+  let acquired = false
+  try {
+    while (Date.now() < deadline) {
+      const raw = localStorage.getItem(REFRESH_LOCK_KEY)
+      const current = raw ? (JSON.parse(raw) as { id: string; expiresAt: number }) : null
+      if (!current || current.expiresAt < Date.now()) {
+        localStorage.setItem(
+          REFRESH_LOCK_KEY,
+          JSON.stringify({ id: lockId, expiresAt: Date.now() + leaseMs }),
+        )
+        await new Promise((r) => setTimeout(r, 5))
+        const verifyRaw = localStorage.getItem(REFRESH_LOCK_KEY)
+        const verify = verifyRaw
+          ? (JSON.parse(verifyRaw) as { id: string; expiresAt: number })
+          : null
+        if (verify?.id === lockId) {
+          acquired = true
+          break
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  } catch {
+    // localStorage unavailable — proceed without cross-tab lock
+  }
+
+  try {
+    return await fn()
+  } finally {
+    if (acquired) {
+      try {
+        const raw = localStorage.getItem(REFRESH_LOCK_KEY)
+        const current = raw ? (JSON.parse(raw) as { id: string }) : null
+        if (current?.id === lockId) {
+          localStorage.removeItem(REFRESH_LOCK_KEY)
+        }
+      } catch {
+        // Ignore storage cleanup errors
+      }
+    }
+  }
+}
+
 /**
  * Ensures a fresh access token is available.
  *
  * RULES:
+ *  - When forceRefresh=false, returns cached in-memory token if present.
+ *  - When forceRefresh=true (on 401), ALWAYS requests a fresh token via /auth/refresh.
  *  - NEVER calls apiFetch() — uses raw fetch() to break the recursion chain.
- *  - Deduplicates concurrent refresh calls via refreshPromise.
- *  - On success:  calls setAccessToken() and resolves with the new token.
- *  - On failure:  rejects; the caller is responsible for auth cleanup.
+ *  - Deduplicates concurrent refresh calls within the tab and across tabs.
  */
-export function ensureFreshToken(): Promise<string> {
-  // Fast path — token is already in memory
-  if (accessToken) {
+export function ensureFreshToken(forceRefresh = false): Promise<string> {
+  ensureAuthChannelListener()
+
+  if (!forceRefresh && accessToken) {
     return Promise.resolve(accessToken)
   }
 
-  // Dedup — if a refresh is already in-flight, reuse it
   if (!refreshPromise) {
-    refreshPromise = (async (): Promise<string> => {
-      // Use raw fetch() — NOT apiFetch() — to prevent the recursive 401 loop.
-      //
-      // IMPORTANT: Send NO headers and NO body.
-      //   - No Content-Type: the request has no body; browsers reject a
-      //     Content-Type: application/json header on an empty POST.
-      //   - No Authorization: we are refreshing precisely because we have no
-      //     valid access token; sending one would be wrong.
-      //   - credentials:'include' sends the httpOnly refresh_token cookie.
+    const tokenBeforeRefresh = accessToken
+
+    refreshPromise = withCrossTabRefreshLock(async (): Promise<string> => {
+      // Yield one tick so any queued BroadcastChannel message from a sibling tab
+      // that just held the lock is processed before we inspect accessToken.
+      await new Promise((r) => setTimeout(r, 0))
+      if (accessToken && accessToken !== tokenBeforeRefresh) {
+        return accessToken
+      }
+
+      // Raw fetch() — NO Content-Type header, NO body, NO Authorization header.
       const response = await fetch(`${BASE_URL}/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
       })
 
       if (!response.ok) {
-        // Throw a structured error so callers can distinguish auth failures
-        // from network errors if needed.
         const body = await response.json().catch(() => ({}))
         const err = new Error(
           (body as ApiError).message ?? 'Refresh token invalid or expired',
@@ -104,9 +245,12 @@ export function ensureFreshToken(): Promise<string> {
       }
 
       setAccessToken(body.accessToken)
+      authSync.onTokenRefreshed?.(body.accessToken)
+      setSessionCookie()
+      broadcastAuthEvent({ type: 'TOKEN_REFRESHED', accessToken: body.accessToken })
+
       return body.accessToken
-    })().finally(() => {
-      // Always clear so the next expiry can trigger a new refresh.
+    }).finally(() => {
       refreshPromise = null
     })
   }
@@ -120,14 +264,19 @@ export function ensureFreshToken(): Promise<string> {
 
 function clearSessionAndRedirect(callbackPath?: string) {
   if (typeof window === 'undefined') return
+  if (isRedirecting || window.location.pathname.startsWith('/login')) return
+
+  isRedirecting = true
   setAccessToken(null)
+  authSync.onSessionCleared?.()
   try {
     sessionStorage.removeItem('wms-auth')
   } catch {
     // sessionStorage may be unavailable in some contexts
   }
-  // Clear the middleware-visible session marker
-  document.cookie = 'wms_session=; path=/; max-age=0; samesite=lax'
+  clearSessionCookie()
+  broadcastAuthEvent({ type: 'SESSION_CLEARED' })
+
   const cb = callbackPath ?? window.location.pathname
   window.location.href = `/login?callbackUrl=${encodeURIComponent(cb)}`
 }
@@ -141,9 +290,9 @@ async function apiFetch<T>(
   init: RequestInit = {},
   retry = true,
 ): Promise<T> {
-  // Add Content-Type only when there is an actual serialised body to send.
-  // Checking typeof string ensures we don't set the header for FormData,
-  // Blob, or other non-JSON body types that callers might pass in future.
+  ensureAuthChannelListener()
+
+  const requestToken = accessToken
   const hasJsonBody =
     typeof init.body === 'string' && init.body.length > 0
   const headers: Record<string, string> = {
@@ -151,28 +300,44 @@ async function apiFetch<T>(
     ...(init.headers as Record<string, string> ?? {}),
   }
 
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`
+  if (requestToken && !isPublicAuthPath(path)) {
+    headers['Authorization'] = `Bearer ${requestToken}`
   }
 
   const response = await fetch(`${BASE_URL}${path}`, {
     ...init,
     headers,
-    credentials: 'include', // send refresh token cookie on same-origin requests
+    credentials: 'include',
   })
 
   // ── 401 handling — attempt silent refresh then retry exactly once ──
-  if (response.status === 401 && retry) {
-    try {
-      await ensureFreshToken()
-    } catch {
-      // Refresh failed — session is unrecoverable. Redirect to login.
-      clearSessionAndRedirect()
-      throw new Error('Session expired. Please log in again.')
+  if (response.status === 401 && !isPublicAuthPath(path)) {
+    if (retry) {
+      // Another concurrent request or tab already refreshed the token while ours was in-flight
+      if (accessToken && accessToken !== requestToken) {
+        return apiFetch<T>(path, init, false)
+      }
+
+      try {
+        await ensureFreshToken(true)
+      } catch (err: unknown) {
+        const status = (err as { statusCode?: number })?.statusCode
+        if (status === 401 || status === 403) {
+          clearSessionAndRedirect()
+        }
+        throw err
+      }
+
+      return apiFetch<T>(path, init, false)
     }
 
-    // Retry the original request with the new token (retry=false prevents loops)
-    return apiFetch<T>(path, init, false)
+    // Freshly refreshed token was still rejected with 401
+    clearSessionAndRedirect()
+    throw {
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: 'Session expired. Please log in again.',
+    } satisfies ApiError
   }
 
   if (!response.ok) {
@@ -198,9 +363,6 @@ async function apiFetch<T>(
 
 export const api = {
   get: <T>(path: string) => apiFetch<T>(path),
-  // body is only serialised and attached when it is explicitly provided.
-  // Calling api.post('/path') with no body sends a clean bodyless POST —
-  // no Content-Type header, no JSON.stringify(undefined) = "undefined" string.
   post: <T>(path: string, body?: unknown) =>
     apiFetch<T>(
       path,
@@ -225,5 +387,4 @@ export const api = {
   delete: <T>(path: string) => apiFetch<T>(path, { method: 'DELETE' }),
 }
 
-// Re-export the cleanup helper for use in TokenRehydrator
 export { clearSessionAndRedirect }

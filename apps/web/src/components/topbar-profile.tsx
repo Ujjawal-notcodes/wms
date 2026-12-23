@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { useAuthStore } from '@/store/auth.store'
-import { api } from '@/lib/api-client'
+import { api, broadcastAuthEvent, clearSessionCookie } from '@/lib/api-client'
 import { LogOut, User as UserIcon } from 'lucide-react'
 
 export function TopbarProfile() {
@@ -27,7 +27,8 @@ export function TopbarProfile() {
       console.error('Logout request failed:', err)
     } finally {
       clearAuth()
-      document.cookie = 'wms_session=; path=/; max-age=0; samesite=lax'
+      clearSessionCookie()
+      broadcastAuthEvent({ type: 'SESSION_CLEARED' })
       window.location.href = '/login'
     }
   }

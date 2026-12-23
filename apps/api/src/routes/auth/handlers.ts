@@ -1,14 +1,39 @@
 import type { FastifyRequest, FastifyReply } from 'fastify'
 import { db, users, refreshTokens, userRoles, rolePermissions, permissions } from '@wms/db'
-import { eq, and, gt, isNull, inArray } from 'drizzle-orm'
+import { eq, and, gt, gte, isNull, inArray } from 'drizzle-orm'
 import { loginSchema, changePasswordSchema } from '@wms/shared'
 import bcrypt from 'bcryptjs'
 import crypto from 'crypto'
 import { env } from '../../config/env.js'
 import { invalidatePermissionCache } from '../../middleware/require-permission.js'
 
+const ROTATION_GRACE_WINDOW_MS = 10_000
+
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex')
+}
+
+function isSecureCookie(request: FastifyRequest): boolean {
+  return env.COOKIE_SECURE ?? request.protocol === 'https'
+}
+
+function parseDurationSeconds(spec: string, fallbackSeconds: number): number {
+  const match = /^(\d+)\s*([smhd])?$/i.exec(spec.trim())
+  if (!match) return fallbackSeconds
+  const value = Number(match[1])
+  const unit = (match[2] ?? 's').toLowerCase()
+  const multipliers: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 }
+  return value * (multipliers[unit] ?? 1)
+}
+
+function getAuthCookieOptions(request: FastifyRequest, maxAge: number) {
+  return {
+    httpOnly: true,
+    secure: isSecureCookie(request),
+    sameSite: 'lax' as const,
+    path: '/', // '/' so the browser sends cookies across Next.js + API paths on the same site
+    maxAge,
+  }
 }
 
 export async function login(request: FastifyRequest, reply: FastifyReply) {
@@ -70,22 +95,17 @@ export async function login(request: FastifyRequest, reply: FastifyReply) {
     ipAddress: request.ip,
     userAgent: request.headers['user-agent'],
   })
-  reply.setCookie('refresh_token', rawRefreshToken, {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/', // '/' so the browser sends it on ALL requests (incl. to Next.js,
-               // which the edge middleware reads to detect session presence)
-    maxAge: 7 * 24 * 60 * 60,
-  })
+  reply.setCookie(
+    'refresh_token',
+    rawRefreshToken,
+    getAuthCookieOptions(request, parseDurationSeconds(env.JWT_REFRESH_EXPIRES_IN, 7 * 24 * 60 * 60)),
+  )
 
-  reply.setCookie('access_token', accessToken, {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/',
-    maxAge: 15 * 60,
-  })
+  reply.setCookie(
+    'access_token',
+    accessToken,
+    getAuthCookieOptions(request, parseDurationSeconds(env.JWT_ACCESS_EXPIRES_IN, 15 * 60)),
+  )
 
   return { accessToken }
 }
@@ -101,6 +121,7 @@ export async function refresh(request: FastifyRequest, reply: FastifyReply) {
   }
 
   const tokenHash = hashToken(rawToken)
+  const now = new Date()
 
   const [tokenRecord] = await db
     .select()
@@ -108,9 +129,8 @@ export async function refresh(request: FastifyRequest, reply: FastifyReply) {
     .where(
       and(
         eq(refreshTokens.tokenHash, tokenHash),
-        gt(refreshTokens.expiresAt, new Date()),
-        isNull(refreshTokens.revokedAt)
-      )
+        gt(refreshTokens.expiresAt, now),
+      ),
     )
 
   if (!tokenRecord) {
@@ -134,32 +154,82 @@ export async function refresh(request: FastifyRequest, reply: FastifyReply) {
     })
   }
 
-  await db
-    .update(refreshTokens)
-    .set({ revokedAt: new Date() })
-    .where(eq(refreshTokens.id, tokenRecord.id))
+  const refreshMaxAgeSeconds = parseDurationSeconds(env.JWT_REFRESH_EXPIRES_IN, 7 * 24 * 60 * 60)
 
-  const newRawRefreshToken = crypto.randomBytes(40).toString('hex')
-  const newTokenHash = hashToken(newRawRefreshToken)
+  const rotationResult = await db.transaction(async (tx) => {
+    let revokedAt = tokenRecord.revokedAt
 
-  const expiresAt = new Date()
-  expiresAt.setDate(expiresAt.getDate() + 7)
+    if (!revokedAt) {
+      const [claimed] = await tx
+        .update(refreshTokens)
+        .set({ revokedAt: now })
+        .where(and(eq(refreshTokens.id, tokenRecord.id), isNull(refreshTokens.revokedAt)))
+        .returning({ id: refreshTokens.id })
 
-  await db.insert(refreshTokens).values({
-    userId: user.id,
-    tokenHash: newTokenHash,
-    expiresAt,
-    ipAddress: request.ip,
-    userAgent: request.headers['user-agent'],
+      if (claimed) {
+        const newRawRefreshToken = crypto.randomBytes(40).toString('hex')
+        const newTokenHash = hashToken(newRawRefreshToken)
+        const expiresAt = new Date(now.getTime() + refreshMaxAgeSeconds * 1000)
+
+        await tx.insert(refreshTokens).values({
+          userId: user.id,
+          tokenHash: newTokenHash,
+          expiresAt,
+          ipAddress: request.ip,
+          userAgent: request.headers['user-agent'],
+        })
+
+        return { rotated: true as const, rawRefreshToken: newRawRefreshToken }
+      }
+
+      // Another concurrent request claimed the token in the same instant; re-read its revokedAt
+      const [latestRecord] = await tx
+        .select({ revokedAt: refreshTokens.revokedAt })
+        .from(refreshTokens)
+        .where(eq(refreshTokens.id, tokenRecord.id))
+      revokedAt = latestRecord?.revokedAt ?? null
+    }
+
+    // Concurrent-tab grace window: allow a recently rotated token ONLY if an unrevoked
+    // successor token exists around that rotation timestamp (prevents logout-token replay).
+    if (revokedAt && now.getTime() - revokedAt.getTime() <= ROTATION_GRACE_WINDOW_MS) {
+      const successorFloor = new Date(revokedAt.getTime() - 2000)
+      const [activeSuccessor] = await tx
+        .select({ id: refreshTokens.id })
+        .from(refreshTokens)
+        .where(
+          and(
+            eq(refreshTokens.userId, user.id),
+            isNull(refreshTokens.revokedAt),
+            gt(refreshTokens.expiresAt, now),
+            gte(refreshTokens.createdAt, successorFloor),
+          ),
+        )
+        .limit(1)
+
+      if (activeSuccessor) {
+        return { rotated: false as const }
+      }
+    }
+
+    return null
   })
 
-  reply.setCookie('refresh_token', newRawRefreshToken, {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/', // must match login path
-    maxAge: 7 * 24 * 60 * 60,
-  })
+  if (!rotationResult) {
+    return reply.status(401).send({
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: 'Invalid or expired refresh token',
+    })
+  }
+
+  if (rotationResult.rotated) {
+    reply.setCookie(
+      'refresh_token',
+      rotationResult.rawRefreshToken,
+      getAuthCookieOptions(request, refreshMaxAgeSeconds),
+    )
+  }
 
   const accessToken = await reply.jwtSign({
     sub: user.id,
@@ -167,13 +237,11 @@ export async function refresh(request: FastifyRequest, reply: FastifyReply) {
     orgId: user.orgId,
   })
 
-  reply.setCookie('access_token', accessToken, {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/',
-    maxAge: 15 * 60,
-  })
+  reply.setCookie(
+    'access_token',
+    accessToken,
+    getAuthCookieOptions(request, parseDurationSeconds(env.JWT_ACCESS_EXPIRES_IN, 15 * 60)),
+  )
 
   return { accessToken }
 }
@@ -189,13 +257,14 @@ export async function logout(request: FastifyRequest, reply: FastifyReply) {
       .where(eq(refreshTokens.tokenHash, tokenHash))
   }
 
-  reply.clearCookie('refresh_token', {
-    path: '/', // must match set path
-  })
-
-  reply.clearCookie('access_token', {
+  const clearOpts = {
     path: '/',
-  })
+    secure: isSecureCookie(request),
+    sameSite: 'lax' as const,
+  }
+
+  reply.clearCookie('refresh_token', clearOpts)
+  reply.clearCookie('access_token', clearOpts)
 
   return reply.status(204).send()
 }

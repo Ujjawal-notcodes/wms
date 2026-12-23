@@ -15,10 +15,10 @@ async function start() {
   const app = await buildApp()
 
   try {
-    await app.listen({ port: env.PORT, host: '0.0.0.0' })
-    app.log.info(`🚀  WMS API running on http://0.0.0.0:${env.PORT}`)
+    await app.listen({ port: env.PORT, host: env.HOST })
+    app.log.info(`🚀  WMS API running on http://${env.HOST}:${env.PORT}`)
     app.log.info(`📍  API prefix: ${env.API_PREFIX}`)
-    app.log.info(`🔍  Health: http://0.0.0.0:${env.PORT}/health`)
+    app.log.info(`🔍  Health: http://${env.HOST}:${env.PORT}/health`)
   } catch (err) {
     app.log.error(err)
     process.exit(1)
